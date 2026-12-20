@@ -1,0 +1,14 @@
+data/
+models/
+runs/
+*.zip
+*.csv
+*.bin
+*.safetensors
+*.pt
+*.pth
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+.env
