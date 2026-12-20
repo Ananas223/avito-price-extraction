@@ -1,4 +1,4 @@
-"""Сравнение DeepPavlov/rubert-base-cased-conversational с RuBERT-tiny2."""
+"""Обучение трёх RuBERT Conversational с разными seed для гибридного решения."""
 import argparse
 import csv
 import random
@@ -40,14 +40,11 @@ def update(model, batch, optimizer, scaler, token_budget):
     return total
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--probe", action="store_true")
-    parser.add_argument("--tokens", type=int, default=2560)
-    args = parser.parse_args()
+def train_seed(seed, tokens, epochs, probe=False):
+    dest = DEST if seed == 42 else OUT / "conversational-ensemble" / str(seed)
     torch.set_num_threads(4)
-    random.seed(SEED)
-    torch.manual_seed(SEED)
+    random.seed(seed)
+    torch.manual_seed(seed)
     tokenizer = AutoTokenizer.from_pretrained(SOURCE, local_files_only=True)
     assert tokenizer.is_fast and tokenizer.pad_token_id == 0
     model, info = AutoModelForQuestionAnswering.from_pretrained(
@@ -60,12 +57,12 @@ def main():
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
                                   lr=LR, fused=DEVICE == "cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=DEVICE == "cuda", init_scale=1024)
-    if args.probe:
+    if probe:
         model.train()
         for n in (64, 256, 96, 128, 256):
             batch = [SimpleNamespace(ids=[101]+[134]*(n-2)+[102], label=(3, 5))] * BATCH
             start = perf_counter()
-            loss = update(model, batch, optimizer, scaler, args.tokens)
+            loss = update(model, batch, optimizer, scaler, tokens)
             print(n, float(loss), round(perf_counter()-start, 3), "s, MiB",
                   torch.cuda.max_memory_allocated()//2**20, torch.cuda.max_memory_reserved()//2**20)
         return
@@ -79,15 +76,15 @@ def main():
     print("extra x2", len(extra), "steps per epoch", len(groups))
     steps = len(groups)*EPOCHS
     schedule = get_linear_schedule_with_warmup(optimizer, steps//10, steps)
-    DEST.mkdir(exist_ok=True, parents=True)
+    dest.mkdir(exist_ok=True, parents=True)
     best = -1.
-    for epoch in range(1, EPOCHS+1):
+    for epoch in range(1, epochs+1):
         model.train()
         random.shuffle(groups)
         total = 0.
         started = perf_counter()
         for step, batch in enumerate(groups, 1):
-            total += update(model, batch, optimizer, scaler, args.tokens)
+            total += update(model, batch, optimizer, scaler, tokens)
             schedule.step()
             if step % 100 == 0 or step == len(groups):
                 print(f"epoch {epoch}, {step}/{len(groups)}, loss {total.item()/step:.4f}, "
@@ -97,20 +94,35 @@ def main():
         preds = predict(model, validation, threshold=0.)
         regular = category_scores(val, preds, verbose=True)
         macro = mean(regular.values())
-        save(val, preds, DEST / f"val_epoch_{epoch}.csv")
+        save(val, preds, dest / f"val_epoch_{epoch}.csv")
         record = dict(epoch=epoch, train_loss=total.item()/len(groups), seconds=elapsed,
                       next_lr=schedule.get_last_lr()[0], **regular, macro=macro)
-        with (DEST / "metrics.csv").open("w" if epoch == 1 else "a", newline="", encoding="utf-8") as f:
+        with (dest / "metrics.csv").open("w" if epoch == 1 else "a", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=record)
             if epoch == 1:
                 writer.writeheader()
             writer.writerow(record)
-        if macro > best:
-            best = macro
-            model.save_pretrained(DEST / "best")
-            tokenizer.save_pretrained(DEST / "best")
-            (DEST / "best" / "epoch.txt").write_text(str(epoch), encoding="utf-8")
-        print(f"Epoch {epoch}: macro={macro:.5f}, best={best:.5f}", flush=True)
+        best = max(best, macro)
+        if epoch == 5:
+            folder = dest / "best" if seed == 42 else dest
+            model.save_pretrained(folder)
+            tokenizer.save_pretrained(folder)
+            (folder / "epoch.txt").write_text(str(epoch), encoding="utf-8")
+        print(f"Seed {seed}, epoch {epoch}, macro={macro:.5f}, best={best:.5f}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tokens", type=int, default=2560)
+    parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--research", action="store_true", help="Оценить также эпохи 6 и 7 у seed 42")
+    args = parser.parse_args()
+    for seed in (SEED, 123, 2026):
+        # Во всех случаях расписание рассчитано на семь эпох. Для ансамбля берём пятую.
+        train_seed(seed, args.tokens, EPOCHS if args.research and seed == SEED else 5, args.probe)
+        if args.probe:
+            break
+        torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
